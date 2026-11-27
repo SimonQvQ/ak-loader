@@ -58,7 +58,7 @@ class XposedEntry : IXposedHookLoadPackage {
         }
         // 下载加速与战斗功能互不影响：它只调节 fsync 频率，即使引擎因版本
         // 不匹配被跳过也照常生效——更新包下载慢的时候正是最需要它的时候。
-        if (flag("f_fast_download", true)) {
+        if (flag("fast_download", true)) {
             DownloadTuning.install { log(it) }
         }
         val delayMs = num("delay_ms", 5000, 0, 60_000)

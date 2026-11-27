@@ -13,6 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MAIN_ACTIVITY = ROOT / "android/app/src/main/kotlin/dev/ak/ak_loader/MainActivity.kt"
+XPOSED_ENTRY = ROOT / "android/app/src/main/kotlin/dev/ak/ak_loader/XposedEntry.kt"
 
 def dart_keys():
     text = (ROOT / "lib/main.dart").read_text()
@@ -30,6 +31,17 @@ def kotlin_blocks():
     accepted = set(re.findall(r'call\.argument<[^>]+>\("([^"]+)"\)', save))
     return returned, accepted
 
+def stored_keys():
+    """prefs 里真正存下来的键，以及模块侧真正读的键。"""
+    main = MAIN_ACTIVITY.read_text()
+    save = main.split('"saveConfig" ->', 1)[1].split('"launch" ->', 1)[0]
+    written = set(re.findall(r'\.put[A-Za-z]+\("([^"]+)"', save))
+
+    entry = XPOSED_ENTRY.read_text()
+    read = set(re.findall(r'(?:flag|num)\("([^"]+)"', entry))
+    return written, read
+
+
 def main():
     dart_sent, dart_read = dart_keys()
     kt_returned, kt_accepted = kotlin_blocks()
@@ -44,11 +56,16 @@ def main():
     for k in sorted(dart_read - kt_returned):
         problems.append(f"Dart 读取 '{k}'，但 config 没有返回")
 
+    written, entry_read = stored_keys()
+    for k in sorted(entry_read - written):
+        problems.append(f"模块读取 '{k}'，但 saveConfig 从不写入（开关永远无效）")
+
     for p in problems:
         print(f"FAIL: {p}")
     if problems:
         return 1
-    print(f"OK: 发送/接收 {len(dart_sent)} 键、返回/读取 {len(dart_read)} 键，两侧一致")
+    print(f"OK: 发送/接收 {len(dart_sent)} 键、返回/读取 {len(dart_read)} 键、"
+          f"写入/模块读取 {len(written)} 键，全部一致")
     return 0
 
 if __name__ == "__main__":
