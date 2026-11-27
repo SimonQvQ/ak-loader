@@ -8,7 +8,7 @@ import java.io.RandomAccessFile
  * 让游戏自身的资源下载跑满带宽。
  *
  * 游戏的下载循环（`com.hypergryph.download.HGDownloadFile.request` /
- * `requestPatch`，反编译自 2.7.81）是这样的：
+ * `requestPatch`，反编译自 2.7.81 与 2.7.91，两版结构一致）是这样的：
  *
  * ```java
  * byte[] buf = new byte[8192];
@@ -50,31 +50,50 @@ object DownloadTuning {
      */
     private val skipped = java.util.concurrent.atomic.AtomicLong()
 
+    /**
+     * 每个文件判定一次「是不是下载」。判定必须按文件而不是按线程：游戏的下载
+     * 跑在 `ScheduledThreadPoolExecutor` 上，线程会复用，一旦按线程缓存，线程
+     * 被复用来写存档时那些 fsync 也会被拦掉。这里用弱引用键，文件关掉就能回收。
+     */
+    private val verdicts = java.util.Collections.synchronizedMap(
+        java.util.WeakHashMap<RandomAccessFile, Boolean>()
+    )
+
+    /**
+     * 有过被拦掉的 sync、还没补过的文件。必须**跨线程**共享：文件可能在 A 线
+     * 程写、B 线程关，按线程存会让补同步漏掉，文件尾部就停在页缓存里了。
+     */
+    private val dirty: MutableSet<RandomAccessFile> = java.util.Collections.newSetFromMap(
+        java.util.Collections.synchronizedMap(java.util.WeakHashMap<RandomAccessFile, Boolean>())
+    )
+
+    /** 节流窗口按线程算：不同下载线程各自有节奏，共用会把彼此压得更慢。 */
+    private val lastSync = ThreadLocal.withInitial { 0L }
+
     fun install(log: (String) -> Unit) {
         if (installed) return
         try {
             val getFd = RandomAccessFile::class.java.getMethod("getFD")
             XposedBridge.hookMethod(getFd, object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    val state = perThread.get()
-                    if (!state.isDownload && !isDownloadCaller()) return
-                    state.isDownload = true
+                    val raf = param.thisObject as? RandomAccessFile ?: return
+                    if (!isDownloadFile(raf)) return
 
-                    val raf = param.thisObject as RandomAccessFile
                     val now = System.nanoTime()
-                    if (now - state.lastSync < MIN_SYNC_INTERVAL_NANOS) {
+                    val previous = lastSync.get()
+                    if (now - previous < MIN_SYNC_INTERVAL_NANOS) {
                         // 让游戏看到 null，它会跳过这次 fd.sync()。数据还在
                         // 页缓存里，下一次放行的 fsync 会一起提交。
-                        state.dirty.add(raf)
+                        dirty.add(raf)
                         val total = skipped.incrementAndGet()
                         // 第一次和之后每 5000 次各报一句，避免刷屏。
                         if (total == 1L || total % 5000L == 0L) {
                             log("下载加速：已跳过 $total 次 fsync")
                         }
-                        param.result = null
+                        param.setResult(null)
                     } else {
-                        state.lastSync = now
-                        state.dirty.remove(raf)
+                        lastSync.set(now)
+                        dirty.remove(raf)
                     }
                 }
             })
@@ -94,11 +113,10 @@ object DownloadTuning {
         val close = RandomAccessFile::class.java.getMethod("close")
         XposedBridge.hookMethod(close, object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
-                val state = perThread.get()
                 val raf = param.thisObject as? RandomAccessFile ?: return
                 // 这个文件只要有过被拦掉的 sync，就得在关闭前补一次。
-                if (!state.dirty.remove(raf)) return
-                state.lastSync = System.nanoTime()
+                if (!dirty.remove(raf)) return
+                lastSync.set(System.nanoTime())
                 try {
                     raf.fd.sync()
                 } catch (t: Throwable) {
@@ -108,21 +126,17 @@ object DownloadTuning {
         })
     }
 
-    private class ThreadState {
-        var isDownload = false
-        var lastSync = 0L
-        /** 有过被拦掉的 sync、还没补过的文件。用弱引用集合避免长期持有。 */
-        val dirty = java.util.Collections.newSetFromMap(
-            java.util.WeakHashMap<RandomAccessFile, Boolean>()
-        )
+    /** 结果按文件缓存；第一次遇到这个文件时才抓栈。 */
+    private fun isDownloadFile(raf: RandomAccessFile): Boolean {
+        verdicts[raf]?.let { return it }
+        val isDownload = isDownloadCaller()
+        verdicts[raf] = isDownload
+        return isDownload
     }
 
-    private val perThread = ThreadLocal.withInitial { ThreadState() }
-
     /**
-     * 栈里出现下载类才节流。用栈帧判断而不是线程名：游戏用的是匿名的
-     * `ScheduledThreadPoolExecutor` 线程，没有可匹配的名字。判定结果按线程缓存，
-     * 高速下载时 hook 每秒会被调用上万次，重复抓栈的开销会盖过省下的 fsync。
+     * 栈里出现下载类才算。用栈帧判断而不是线程名：游戏用的是匿名的
+     * `ScheduledThreadPoolExecutor` 线程，没有可匹配的名字。
      */
     private fun isDownloadCaller(): Boolean {
         val stack = Thread.currentThread().stackTrace

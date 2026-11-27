@@ -5,31 +5,25 @@
 窗口内让 `RandomAccessFile.getFD()` 返回 null，游戏自己的 `if (fd != null)` 于
 是跳过那一次同步；文件关闭前再补一次真正的 fsync。
 
-这里不跑 Android，只把同一套判定逻辑复刻一遍，锁住三条不变量：
+这里不跑 Android，只把同一套判定逻辑复刻一遍，锁住这些不变量：
 
 1. 高频同步会被合并掉（否则等于没优化）。
 2. 合并之后文件内容仍然完整。
 3. 每个被跳过的文件在关闭前都补了一次真正的 fsync，尾部不会留在页缓存。
+4. 判定按**文件**而非线程：线程池线程被复用来写别的文件时不许节流。
+5. `dirty` 跨线程共享：A 线程写、B 线程关，补同步也不能漏。
 
 Kotlin 侧判定改动时这个测试会失败，提醒同步修改。
 """
 
 import os
 import tempfile
+import threading
 import time
 import unittest
 
 SYNC_INTERVAL = 0.250  # 与 DownloadTuning.MIN_SYNC_INTERVAL_NANOS 一致
 CHUNK = 8192
-
-
-class ThreadState:
-    """对应 Kotlin 里按线程保存的 ThreadState。"""
-
-    def __init__(self):
-        self.is_download = False
-        self.last_sync = 0.0
-        self.dirty = set()   # 有过被拦掉的同步、还没补过的文件
 
 
 class DownloadThrottle:
@@ -38,32 +32,46 @@ class DownloadThrottle:
     def __init__(self):
         self.real_syncs = 0
         self.hidden = 0
-        self.state = ThreadState()
+        # 按文件缓存「是不是下载」的判定，对应 Kotlin 的 verdicts 弱引用表。
+        self.verdicts = {}
+        # 跨线程共享：对应 Kotlin 里全局的 dirty 集合。
+        self.dirty = set()
+        self.lock = threading.Lock()
+        # 节流窗口按线程算，对应 Kotlin 的 lastSync ThreadLocal。
+        self._local = threading.local()
+
+    def _last_sync(self):
+        return getattr(self._local, 'value', 0.0)
+
+    def _set_last_sync(self, value):
+        self._local.value = value
 
     def get_fd(self, handle, is_download_caller=True):
         """返回 True 表示放行（游戏会真的 fsync），False 表示隐藏。"""
-        s = self.state
-        if not s.is_download and not is_download_caller:
+        if handle not in self.verdicts:
+            self.verdicts[handle] = is_download_caller
+        if not self.verdicts[handle]:
             return True
-        s.is_download = True
+
         now = time.monotonic()
-        if now - s.last_sync < SYNC_INTERVAL:
-            s.dirty.add(handle)
-            self.hidden += 1
-            return False
-        s.last_sync = now
-        s.dirty.discard(handle)
-        self.real_syncs += 1
-        return True
+        with self.lock:
+            if now - self._last_sync() < SYNC_INTERVAL:
+                self.dirty.add(handle)
+                self.hidden += 1
+                return False
+            self._set_last_sync(now)
+            self.dirty.discard(handle)
+            self.real_syncs += 1
+            return True
 
     def before_close(self, handle):
-        s = self.state
-        if handle not in s.dirty:
-            return
-        s.dirty.discard(handle)
-        s.last_sync = time.monotonic()
-        os.fsync(handle.fileno())
-        self.real_syncs += 1
+        with self.lock:
+            if handle not in self.dirty:
+                return
+            self.dirty.discard(handle)
+            self._set_last_sync(time.monotonic())
+            os.fsync(handle.fileno())
+            self.real_syncs += 1
 
 
 class ThrottleTests(unittest.TestCase):
@@ -75,13 +83,13 @@ class ThrottleTests(unittest.TestCase):
             os.unlink(os.path.join(self.dir, name))
         os.rmdir(self.dir)
 
-    def _write(self, throttle, name, chunks):
+    def _write(self, throttle, name, chunks, is_download_caller=True):
         path = os.path.join(self.dir, name)
         with open(path, 'wb') as fh:
             buf = b'x' * CHUNK
             for _ in range(chunks):
                 fh.write(buf)
-                if throttle.get_fd(fh):
+                if throttle.get_fd(fh, is_download_caller):
                     os.fsync(fh.fileno())
             throttle.before_close(fh)
         return path
@@ -129,6 +137,39 @@ class ThrottleTests(unittest.TestCase):
             handle.close()
         # 存档之类的写入不在下载调用栈里，一次都不能被拦。
         self.assertEqual(throttle.hidden, 0)
+
+    def test_reused_thread_does_not_throttle_other_files(self):
+        """线程池线程写完下载再写别的文件，后者不能被节流。
+
+        按线程缓存判定（`state.isDownload` 一旦置真就永远为真）会让复用的线程
+        继续拦截无关写入——那些文件可能正在存档。
+        """
+        throttle = DownloadThrottle()
+        self._write(throttle, 'dl.bin', 64)             # 下载文件，会被拦
+        hidden_after_download = throttle.hidden
+        self.assertGreater(hidden_after_download, 0)
+
+        # 同一个线程（同一个 ThreadState）接着写一个非下载文件。
+        path = self._write(throttle, 'save.bin', 64, is_download_caller=False)
+        self.assertEqual(throttle.hidden, hidden_after_download)
+        self.assertEqual(os.path.getsize(path), 64 * CHUNK)
+
+    def test_dirty_survives_a_different_thread_closing(self):
+        """文件在 A 线程写、B 线程关，补同步不能漏。"""
+        throttle = DownloadThrottle()
+        handle = open(os.path.join(self.dir, 'h.bin'), 'wb')
+        try:
+            handle.write(b'x' * CHUNK)
+            throttle.get_fd(handle)   # 放行
+            throttle.get_fd(handle)   # 拦掉 → dirty
+            before = throttle.real_syncs
+            # 换一个线程关闭，模拟 file handle 跨线程移交。
+            worker = threading.Thread(target=throttle.before_close, args=(handle,))
+            worker.start()
+            worker.join()
+            self.assertEqual(throttle.real_syncs, before + 1)
+        finally:
+            handle.close()
 
 
 if __name__ == '__main__':
