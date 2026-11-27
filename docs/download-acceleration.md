@@ -56,17 +56,22 @@ this.semaphore.release();
 
 `android/app/src/main/kotlin/dev/ak/ak_loader/DownloadTuning.kt`：
 
-- hook `java.io.FileDescriptor.sync()`，**只**在调用栈里出现
+- hook `java.io.RandomAccessFile.getFD()`，**只**在调用栈里出现
   `com.hypergryph.download.HGDownloadFile` / `HGDownloadTask` 时节流；存档等其它
   写入路径完全不受影响。
-- 250 ms 窗口内的重复 `fsync` 直接返回（`param.setResult(null)` 跳过原方法）。
-  数据仍在页缓存，下一次真正的 `fsync` 一并提交。
+- 250 ms 窗口内让 `getFD()` 返回 `null`，游戏自己的 `if (fd != null)` 于是跳过
+  那一次 `fd.sync()`。数据仍在页缓存，下一次放行的 `fsync` 一并提交。
+
+  这里特意**不**去 hook `FileDescriptor.sync()`：它是 `native` 方法，在 ART 上
+  拦截 native 方法依赖 inline hook，跨版本不可靠。`getFD()` 是纯 Java 方法，而且
+  反编译确认两处调用的返回值只用于 `sync()`，没有别的用途，所以隐藏它是安全的。
 - 下载线程是匿名的 `ScheduledThreadPoolExecutor` 线程，没有可匹配的名字，所以用
   栈帧判断；判定结果按线程缓存，避免 90 MB/s 下每秒上万次抓栈。
 - hook `RandomAccessFile.close()`，在关文件前补一次真正的 `fsync`。否则被节流的
-  最后一段数据可能只停在页缓存，进程被杀会留下截断文件。这次补同步用
-  `inFinalSync` 标志绕过节流，保证它真的执行。
-- 同一线程会连续下载多个文件，收尾同步按文件对象判断，每个文件补一次。
+  最后一段数据可能只停在页缓存，进程被杀会留下截断文件。这个补同步直接调用
+  `fd.sync()`，不经过 `getFD()`，因此不受窗口限制。
+- 同一线程会连续下载多个文件，所以「有没有被拦过」按文件对象记录（弱引用集合），
+  每个文件在关闭前都会补一次。
 
 界面里的「加速资源下载」开关默认开启，关掉即恢复游戏原生行为。
 

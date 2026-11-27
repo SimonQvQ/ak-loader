@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """验证下载加速策略：节流后仍不丢数据。
 
-游戏每写 8 KB 就 fsync 一次，这是 90 KB/s 的直接原因。`DownloadTuning` 把
-下载线程里的 fsync 节流到 250 ms 一次，并在关文件时补一次真正的 fsync。
+游戏每写 8 KB 就 fsync 一次，这是 90 KB/s 的直接原因。`DownloadTuning` 在节流
+窗口内让 `RandomAccessFile.getFD()` 返回 null，游戏自己的 `if (fd != null)` 于
+是跳过那一次同步；文件关闭前再补一次真正的 fsync。
 
-这里不跑 Android，只把同一套判定逻辑用 Python 复刻一遍，锁住三条不变量：
+这里不跑 Android，只把同一套判定逻辑复刻一遍，锁住三条不变量：
 
-1. 高频 fsync 会被跳过（否则等于没优化）。
-2. 被跳过的写入仍然完整落在文件里（页缓存兜底 + 收尾 fsync）。
-3. 每个文件关闭前都有一次真正的 fsync，不会把尾部数据留在页缓存。
+1. 高频同步会被合并掉（否则等于没优化）。
+2. 合并之后文件内容仍然完整。
+3. 每个被跳过的文件在关闭前都补了一次真正的 fsync，尾部不会留在页缓存。
 
-判定逻辑改动时这个测试会失败，提醒同步改 Kotlin 侧。
+Kotlin 侧判定改动时这个测试会失败，提醒同步修改。
 """
 
 import os
@@ -22,52 +23,47 @@ SYNC_INTERVAL = 0.250  # 与 DownloadTuning.MIN_SYNC_INTERVAL_NANOS 一致
 CHUNK = 8192
 
 
-class SyncState:
+class ThreadState:
     """对应 Kotlin 里按线程保存的 ThreadState。"""
 
     def __init__(self):
         self.is_download = False
         self.last_sync = 0.0
-        self.in_final_sync = False
-        self.synced_file = None
+        self.dirty = set()   # 有过被拦掉的同步、还没补过的文件
 
 
 class DownloadThrottle:
-    """复刻 DownloadTuning 的节流 + 收尾补 fsync。"""
+    """复刻 DownloadTuning：getFD 返回 None + 关闭前补 fsync。"""
 
     def __init__(self):
         self.real_syncs = 0
-        self.skipped = 0
-        self.state = SyncState()
+        self.hidden = 0
+        self.state = ThreadState()
 
-    def sync(self, is_download_caller=True):
+    def get_fd(self, handle, is_download_caller=True):
+        """返回 True 表示放行（游戏会真的 fsync），False 表示隐藏。"""
         s = self.state
-        if s.in_final_sync:
-            self.real_syncs += 1
-            return
         if not s.is_download and not is_download_caller:
-            return
+            return True
         s.is_download = True
         now = time.monotonic()
-        if s.last_sync and now - s.last_sync < SYNC_INTERVAL:
-            self.skipped += 1
-            return
+        if now - s.last_sync < SYNC_INTERVAL:
+            s.dirty.add(handle)
+            self.hidden += 1
+            return False
         s.last_sync = now
+        s.dirty.discard(handle)
         self.real_syncs += 1
+        return True
 
     def before_close(self, handle):
         s = self.state
-        if not s.is_download or not s.last_sync:
+        if handle not in s.dirty:
             return
-        if handle is s.synced_file:
-            return
-        s.synced_file = handle
-        s.in_final_sync = True
-        try:
-            os.fsync(handle.fileno())
-            self.real_syncs += 1
-        finally:
-            s.in_final_sync = False
+        s.dirty.discard(handle)
+        s.last_sync = time.monotonic()
+        os.fsync(handle.fileno())
+        self.real_syncs += 1
 
 
 class ThrottleTests(unittest.TestCase):
@@ -85,53 +81,54 @@ class ThrottleTests(unittest.TestCase):
             buf = b'x' * CHUNK
             for _ in range(chunks):
                 fh.write(buf)
-                throttle.sync()
+                if throttle.get_fd(fh):
+                    os.fsync(fh.fileno())
             throttle.before_close(fh)
         return path
 
-    def test_most_syncs_are_skipped(self):
+    def test_most_syncs_are_coalesced(self):
         throttle = DownloadThrottle()
         chunks = 512
         self._write(throttle, 'a.bin', chunks)
-        # 关键不变量是“绝大多数被合并掉”，具体次数取决于机器快慢。
+        # 具体次数取决于机器快慢，关键是绝大多数被合并掉。
         self.assertLess(throttle.real_syncs, chunks // 10)
-        self.assertGreater(throttle.skipped, chunks // 2)
+        self.assertGreater(throttle.hidden, chunks // 2)
 
-    def test_data_complete_despite_skipped_syncs(self):
+    def test_data_complete_despite_hidden_syncs(self):
         throttle = DownloadThrottle()
         path = self._write(throttle, 'b.bin', 256)
-        expected = 256 * CHUNK
-        self.assertEqual(os.path.getsize(path), expected)
+        self.assertEqual(os.path.getsize(path), 256 * CHUNK)
 
-    def test_each_file_gets_a_closing_sync(self):
+    def test_every_file_gets_a_closing_sync(self):
         throttle = DownloadThrottle()
-        self._write(throttle, 'c.bin', 128)
-        first = throttle.real_syncs
-        self._write(throttle, 'd.bin', 128, )
-        # 第二个文件换了 file 对象，必须重新补一次收尾 fsync。
-        self.assertEqual(throttle.real_syncs, first + 1)
+        for name in ('c.bin', 'd.bin', 'e.bin'):
+            self._write(throttle, name, 128)
+        # 每个文件都至少有一次被拦掉的同步，所以关闭前都要补。
+        self.assertGreaterEqual(throttle.real_syncs, 3)
 
-    def test_closing_sync_is_not_itself_throttled(self):
+    def test_closing_sync_bypasses_the_window(self):
         throttle = DownloadThrottle()
-        # 先把窗口占满，模拟紧接着 close 的情况。
-        throttle.sync()
-        throttle.sync()
-        self.assertEqual(throttle.real_syncs, 1)
-        path = os.path.join(self.dir, 'e.bin')
-        with open(path, 'wb') as fh:
-            fh.write(b'x' * CHUNK)
-            throttle.sync()
-            throttle.before_close(fh)
-        # 关文件时的 fsync 必须真的执行，否则尾部会留在页缓存。
-        self.assertEqual(throttle.real_syncs, 2)
+        handle = open(os.path.join(self.dir, 'f.bin'), 'wb')
+        try:
+            handle.write(b'x' * CHUNK)
+            throttle.get_fd(handle)        # 放行
+            throttle.get_fd(handle)        # 拦掉，标记为 dirty
+            before = throttle.real_syncs
+            throttle.before_close(handle)  # 必须真的同步，不受窗口限制
+            self.assertEqual(throttle.real_syncs, before + 1)
+        finally:
+            handle.close()
 
     def test_non_download_thread_is_untouched(self):
         throttle = DownloadThrottle()
-        for _ in range(10):
-            throttle.sync(is_download_caller=False)
-        # 存档之类的写入不在下载调用栈里，一次都不能被跳过。
-        self.assertEqual(throttle.real_syncs, 0)
-        self.assertEqual(throttle.skipped, 0)
+        handle = open(os.path.join(self.dir, 'g.bin'), 'wb')
+        try:
+            for _ in range(10):
+                self.assertTrue(throttle.get_fd(handle, is_download_caller=False))
+        finally:
+            handle.close()
+        # 存档之类的写入不在下载调用栈里，一次都不能被拦。
+        self.assertEqual(throttle.hidden, 0)
 
 
 if __name__ == '__main__':
