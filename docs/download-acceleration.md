@@ -1,0 +1,92 @@
+# 资源下载加速
+
+明日方舟在 Waydroid 里更新资源时长期只有 ~90 KB/s。这不是网络问题，也不是 Waydroid
+的转发问题，而是游戏自己的下载循环每写 8 KB 就同步落盘一次，在 btrfs 上被事务提交
+拖住。本模块把这个同步节奏放宽，不改游戏的下载逻辑，也不动网络。
+
+## 证据链
+
+### 1. 同一网络下其它下载器是正常的
+
+用同一台机器、同一网络、同一时间，把更新清单里的文件直接抓一遍：
+
+```console
+$ python3 work/preload_update.py
+219 files, 462,688,835 bytes in ~59 s   # ≈ 7.8 MB/s
+```
+
+而游戏自己下同样的数据只有 90 KB/s。差的不是带宽。
+
+### 2. 反编译确认了同步点
+
+游戏 2.7.81 的 `classes4.dex` 里，`com.hypergryph.download.HGDownloadFile` 有两处
+完全相同的写入循环（`request()` 与 `requestPatch()`）：
+
+```java
+byte[] bArr = new byte[8192];
+...
+this.semaphore.acquire();
+randomAccessFile.write(bArr, 0, i);
+FileDescriptor fd = randomAccessFile.getFD();
+if (fd != null) {
+    fd.sync();          // ← 每 8 KB 一次
+}
+UpdateProgress(...);
+this.semaphore.release();
+```
+
+`semaphore` 只保护写 + 同步这一段，同步耗时直接串行化进下载速率。
+
+### 3. 在真实文件系统上复现出同一个数字
+
+`/tmp` 是 tmpfs，测出来的“便宜”是假象。在游戏数据所在的 btrfs（`/dev/sda4`，
+挂载点 `/home`）上重做，写入 16 MB：
+
+| 写入方式 | 耗时 | 速率 |
+|---|---|---|
+| 每 8 KB 一次 `fsync` | 181.32 s | **90 KB/s** |
+| 每 8 KB 写、`fsync` 每 250 ms 一次 | 0.18 s | 92,885 KB/s |
+| 每 8 KB 写、完全不 `fsync` | 0.01 s | 1,381,490 KB/s |
+| 64 KB 写一次、每块 `fsync` | 29.58 s | 554 KB/s |
+
+第一行就是游戏的表现，逐位吻合。第三行说明限制完全来自 `fsync` 频率，而不是
+写入大小或 Python 开销。
+
+## 实现
+
+`android/app/src/main/kotlin/dev/ak/ak_loader/DownloadTuning.kt`：
+
+- hook `java.io.FileDescriptor.sync()`，**只**在调用栈里出现
+  `com.hypergryph.download.HGDownloadFile` / `HGDownloadTask` 时节流；存档等其它
+  写入路径完全不受影响。
+- 250 ms 窗口内的重复 `fsync` 直接返回（`param.setResult(null)` 跳过原方法）。
+  数据仍在页缓存，下一次真正的 `fsync` 一并提交。
+- 下载线程是匿名的 `ScheduledThreadPoolExecutor` 线程，没有可匹配的名字，所以用
+  栈帧判断；判定结果按线程缓存，避免 90 MB/s 下每秒上万次抓栈。
+- hook `RandomAccessFile.close()`，在关文件前补一次真正的 `fsync`。否则被节流的
+  最后一段数据可能只停在页缓存，进程被杀会留下截断文件。这次补同步用
+  `inFinalSync` 标志绕过节流，保证它真的执行。
+- 同一线程会连续下载多个文件，收尾同步按文件对象判断，每个文件补一次。
+
+界面里的「加速资源下载」开关默认开启，关掉即恢复游戏原生行为。
+
+## 验证
+
+```console
+$ python3 scripts/test-download-tuning.py
+Ran 5 tests ... OK
+```
+
+测试锁住三条不变量：高频 `fsync` 被合并、合并后文件内容仍然完整、每个文件关闭前
+都有一次真正的 `fsync`。
+
+真机验证方式：在游戏里触发一次资源更新，观察下载速度；预期从 ~90 KB/s 提升到
+数 MB/s 以上（受实际带宽限制）。如果速度没有变化，先确认 LSPosed 里模块作用域
+包含游戏、且日志里有「下载加速已启用」。
+
+## 相关
+
+- 黑屏（overlay / Houdini）与下载慢是两个独立问题，见
+  `arknights-waydroid-toolbox` 仓库 README 的「启动后黑屏」一节。
+- 游戏版本限定 2.7.81：类名或方法签名变化时 hook 会装不上，日志里会打印
+  「下载加速安装失败」，不会影响游戏启动。

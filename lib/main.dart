@@ -64,6 +64,7 @@ class _HomePageState extends State<HomePage> {
   bool _freeze = false;
   bool _win = false;
   bool _instant = false;
+  bool _fastDownload = true;
   double _atk = 1.0;
   List<GameEntry> _games = const [];
 
@@ -87,6 +88,7 @@ class _HomePageState extends State<HomePage> {
         _freeze = (cfg?['freeze'] as bool?) ?? false;
         _win = (cfg?['win'] as bool?) ?? false;
         _instant = (cfg?['instant'] as bool?) ?? false;
+    _fastDownload = (cfg?['fast_download'] as bool?) ?? true;
         _atk = (((cfg?['atkX10'] as int?) ?? 10) / 10).toDouble();
         _games = (raw ?? const [])
             .map((e) => GameEntry.fromMap(e as Map))
@@ -110,6 +112,7 @@ class _HomePageState extends State<HomePage> {
       'freeze': _freeze,
       'win': _win,
       'instant': _instant,
+      'fast_download': _fastDownload,
       'atkX10': (_atk * 10).round(),
     });
   }
@@ -202,6 +205,19 @@ class _HomePageState extends State<HomePage> {
               onChanged: _enabled ? (v) => setState(() => _speed = v) : null,
               onChangeEnd: (_) => _save(),
             ),
+            const Divider(height: 24),
+            const Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                '下载',
+                style: TextStyle(fontWeight: FontWeight.w600),
+              ),
+            ),
+            _switchRow('加速资源下载', '放宽下载时的落盘节奏，不再每 8 KB 同步一次',
+                _fastDownload, (v) {
+              setState(() => _fastDownload = v);
+              _save();
+            }),
             const Divider(height: 24),
             const Align(
               alignment: Alignment.centerLeft,

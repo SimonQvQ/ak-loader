@@ -2,7 +2,7 @@ name: ak_loader
 description: "明日方舟本地模块控制台"
 # Application source is published on GitHub, not as a pub.dev package.
 publish_to: 'none'
-version: 0.6.1+7
+version: 0.7.0+8
 
 environment:
   sdk: ^3.13.5
