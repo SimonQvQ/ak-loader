@@ -71,6 +71,22 @@ object DownloadTuning {
     private val lastSync = ThreadLocal.withInitial { 0L }
 
     /**
+     * hook 抛出的异常绝不能冒泡回游戏。游戏的调用点是
+     * `semaphore.acquire(); …; randomAccessFile.getFD(); …; semaphore.release();`
+     * ——**没有 try/finally**。只要这里逃出去一个异常，那个许可就永久漏掉，
+     * 下载线程池最终会卡死在 acquire() 上，表现成「下载停住不动」。
+     */
+    private val hookErrors = java.util.concurrent.atomic.AtomicLong()
+
+    @Volatile private var logger: ((String) -> Unit)? = null
+
+    /** 只在第一次出错时报一句，避免把 logcat 刷满。 */
+    private fun failed(where: String, t: Throwable) {
+        if (hookErrors.incrementAndGet() != 1L) return
+        try { logger?.invoke("下载加速：$where 出错（已忽略，下载照常）: $t") } catch (_: Throwable) {}
+    }
+
+    /**
      * 正在补同步的线程标记。补同步需要拿回真实的 fd，而取 fd 走的就是被 hook 的
      * `getFD()`，所以那一次调用必须绕过节流，否则拿到 null。
      */
@@ -78,32 +94,15 @@ object DownloadTuning {
 
     fun install(log: (String) -> Unit) {
         if (installed) return
+        logger = log
         try {
             val getFd = RandomAccessFile::class.java.getMethod("getFD")
             XposedBridge.hookMethod(getFd, object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    // 补同步时我们会自己调用 getFD()（见 hookClose），那次调用
-                    // 也会进到这个 hook 里。不做标记就会把 fd 换成 null，导致
-                    // 关闭前的那次 fsync 抛 NPE 被吞掉，文件尾部留在页缓存。
-                    if (closing.get()) return
-                    val raf = param.thisObject as? RandomAccessFile ?: return
-                    if (!isDownloadFile(raf)) return
-
-                    val now = System.nanoTime()
-                    val previous = lastSync.get()
-                    if (now - previous < MIN_SYNC_INTERVAL_NANOS) {
-                        // 让游戏看到 null，它会跳过这次 fd.sync()。数据还在
-                        // 页缓存里，下一次放行的 fsync 会一起提交。
-                        dirty.add(raf)
-                        val total = skipped.incrementAndGet()
-                        // 第一次和之后每 5000 次各报一句，避免刷屏。
-                        if (total == 1L || total % 5000L == 0L) {
-                            log("下载加速：已跳过 $total 次 fsync")
-                        }
-                        param.setResult(null)
-                    } else {
-                        lastSync.set(now)
-                        dirty.remove(raf)
+                    try {
+                        throttle(param)
+                    } catch (t: Throwable) {
+                        failed("getFD 钩子", t)
                     }
                 }
             })
@@ -115,6 +114,32 @@ object DownloadTuning {
         }
     }
 
+    private fun throttle(param: MethodHookParam) {
+        // 补同步时我们会自己调用 getFD()（见 hookClose），那次调用也会进到这个
+        // hook 里。不做标记就会把 fd 换成 null，导致关闭前的那次 fsync 抛 NPE
+        // 被吞掉，文件尾部留在页缓存。
+        if (closing.get()) return
+        val raf = param.thisObject as? RandomAccessFile ?: return
+        if (!isDownloadFile(raf)) return
+
+        val now = System.nanoTime()
+        val previous = lastSync.get()
+        if (now - previous < MIN_SYNC_INTERVAL_NANOS) {
+            // 让游戏看到 null，它会跳过这次 fd.sync()。数据还在页缓存里，下一次
+            // 放行的 fsync 会一起提交。
+            dirty.add(raf)
+            val total = skipped.incrementAndGet()
+            // 第一次和之后每 5000 次各报一句，避免刷屏。
+            if (total == 1L || total % 5000L == 0L) {
+                logger?.invoke("下载加速：已跳过 $total 次 fsync")
+            }
+            param.setResult(null)
+        } else {
+            lastSync.set(now)
+            dirty.remove(raf)
+        }
+    }
+
     /**
      * 被跳过的最后一次 sync 必须补回来，否则文件尾部只停在页缓存，进程被杀就会
      * 留下截断的文件。`RandomAccessFile` 是无缓冲的，`close()` 直接释放 fd。
@@ -123,20 +148,28 @@ object DownloadTuning {
         val close = RandomAccessFile::class.java.getMethod("close")
         XposedBridge.hookMethod(close, object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
-                val raf = param.thisObject as? RandomAccessFile ?: return
-                // 这个文件只要有过被拦掉的 sync，就得在关闭前补一次。
-                if (!dirty.remove(raf)) return
-                lastSync.set(System.nanoTime())
-                closing.set(true)
                 try {
-                    raf.fd.sync()
+                    closeFixup(param)
                 } catch (t: Throwable) {
-                    // fd 已关闭或只读时同步会抛异常，忽略即可。
-                } finally {
-                    closing.set(false)
+                    failed("close 钩子", t)
                 }
             }
         })
+    }
+
+    private fun closeFixup(param: MethodHookParam) {
+        val raf = param.thisObject as? RandomAccessFile ?: return
+        // 这个文件只要有过被拦掉的 sync，就得在关闭前补一次。
+        if (!dirty.remove(raf)) return
+        lastSync.set(System.nanoTime())
+        closing.set(true)
+        try {
+            raf.fd.sync()
+        } catch (t: Throwable) {
+            // fd 已关闭或只读时同步会抛异常，忽略即可。
+        } finally {
+            closing.set(false)
+        }
     }
 
     /** 结果按文件缓存；第一次遇到这个文件时才抓栈。 */

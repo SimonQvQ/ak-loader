@@ -158,3 +158,27 @@ $ adb logcat -s LSPosed-Bridge | grep '下载加速'
 第 3 条最坑：日志一直显示「下载加速已启用」，看起来完全正常。真正能区分的是
 把 `enabled` 设成 false——立刻打印「模块已关闭」，证明配置文件确实读到了，
 只是键名对不上。现在三条路径都由 CI 里的键名一致性检查盯着。
+
+## 钩子不能把异常还给游戏
+
+`HGDownloadFile` 的两处 fsync 长这样（jadx 反编译 2.7.91，L332 与 L1989）：
+
+```java
+this.semaphore.acquire();
+randomAccessFile.write(buf, 0, n);
+FileDescriptor fd = randomAccessFile.getFD();
+if (fd != null) { fd.sync(); }
+this.semaphore.release();
+```
+
+两点值得记下来：
+
+1. **游戏自己判空了**。`setResult(null)` 让它跳过那次 sync 是安全的，
+   不会抛 NPE——这不是我们凑巧，是它本来就防着 fd 为空。
+2. **`release()` 不在 `try/finally` 里**。所以钩子一旦向外抛异常，那个
+   semaphore 许可就永久漏掉，下载线程池迟早卡死在 `acquire()` 上，
+   表现成「下载停住不动」，而且看不出和 fsync 有关。
+
+因此两个钩子都套了外层 `try/catch(Throwable)`，出错只记一次日志然后放行，
+让游戏走它原本的路径。这条约束有测试盯着：`HookMustNotEscapeTests` 去掉
+外层保护就会红。

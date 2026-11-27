@@ -17,6 +17,7 @@ Kotlin 侧判定改动时这个测试会失败，提醒同步修改。
 """
 
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -41,6 +42,8 @@ class DownloadThrottle:
         self._closing = threading.local()
         # 节流窗口按线程算，对应 Kotlin 的 lastSync ThreadLocal。
         self._local = threading.local()
+        # 钩子内部出错次数，对应 Kotlin 的 hookErrors。
+        self.hook_errors = 0
 
     def _last_sync(self):
         return getattr(self._local, 'value', 0.0)
@@ -68,6 +71,19 @@ class DownloadThrottle:
             self.dirty.discard(handle)
             self.real_syncs += 1
             return True
+
+    def after_get_fd(self, handle, is_download_caller=True):
+        """复刻 Kotlin 侧 afterHookedMethod 的外层保护。
+
+        游戏的调用点是 acquire(); getFD(); release(); ——没有 try/finally。
+        hook 从 getFD 里逃出一个异常，就会永久漏掉一个许可，下载线程池最终
+        卡死在 acquire() 上。所以钩子必须自己吞掉一切异常并放行。
+        """
+        try:
+            return self.get_fd(handle, is_download_caller)
+        except BaseException:
+            self.hook_errors += 1
+            return True    # 放行，让游戏照常走原来的路径
 
     def before_close(self, handle):
         # 只在集合操作上持锁：真正的 fsync 放到锁外，否则 get_fd 会再次进来
@@ -187,5 +203,46 @@ class ThrottleTests(unittest.TestCase):
             handle.close()
 
 
+class HookMustNotEscapeTests(unittest.TestCase):
+    """钩子绝不能把异常抛回游戏：那个调用点没有 try/finally。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_failing_hook_does_not_break_the_write(self):
+        t = DownloadThrottle()
+        path = os.path.join(self.tmp, 'a.bin')
+        f = open(path, 'wb')
+        self.addCleanup(f.close)
+
+        def boom(_handle, _dl=True):
+            raise RuntimeError('栈遍历炸了')
+
+        t.get_fd = boom
+        for _ in range(20):
+            f.write(b'x' * 8192)
+            if t.after_get_fd(f):
+                os.fsync(f.fileno())
+        f.close()
+        self.assertEqual(os.path.getsize(path), 20 * 8192)
+        self.assertGreater(t.hook_errors, 0)
+
+    def test_errors_are_counted_so_they_can_be_logged_once(self):
+        t = DownloadThrottle()
+        path = os.path.join(self.tmp, 'b.bin')
+        f = open(path, 'wb')
+        self.addCleanup(f.close)
+
+        def boom(_handle, _dl=True):
+            raise RuntimeError('x')
+
+        t.get_fd = boom
+        for _ in range(50):
+            t.after_get_fd(f)
+        self.assertEqual(t.hook_errors, 50)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
+
