@@ -44,6 +44,12 @@ object DownloadTuning {
 
     @Volatile private var installed = false
 
+    /**
+     * 累计被跳过的 sync 次数。装好 hook 只说明方法 hook 上了，不等于它真的在
+     * 拦；这个计数在下次资源更新时能从 logcat 直接证明效果。
+     */
+    private val skipped = java.util.concurrent.atomic.AtomicLong()
+
     fun install(log: (String) -> Unit) {
         if (installed) return
         try {
@@ -60,6 +66,11 @@ object DownloadTuning {
                         // 让游戏看到 null，它会跳过这次 fd.sync()。数据还在
                         // 页缓存里，下一次放行的 fsync 会一起提交。
                         state.dirty.add(raf)
+                        val total = skipped.incrementAndGet()
+                        // 第一次和之后每 5000 次各报一句，避免刷屏。
+                        if (total == 1L || total % 5000L == 0L) {
+                            log("下载加速：已跳过 $total 次 fsync")
+                        }
                         param.result = null
                     } else {
                         state.lastSync = now
