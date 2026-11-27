@@ -26,6 +26,9 @@ jobs:
       - name: 下载加速不变量
         run: python3 scripts/test-download-tuning.py
 
+      - name: 两侧配置键一致
+        run: python3 scripts/test-config-keys.py
+
   apk:
     runs-on: ubuntu-latest
     needs: throttle-tests

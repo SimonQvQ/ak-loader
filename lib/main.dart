@@ -88,7 +88,7 @@ class _HomePageState extends State<HomePage> {
         _freeze = (cfg?['freeze'] as bool?) ?? false;
         _win = (cfg?['win'] as bool?) ?? false;
         _instant = (cfg?['instant'] as bool?) ?? false;
-    _fastDownload = (cfg?['fast_download'] as bool?) ?? true;
+        _fastDownload = (cfg?['fast_download'] as bool?) ?? true;
         _atk = (((cfg?['atkX10'] as int?) ?? 10) / 10).toDouble();
         _games = (raw ?? const [])
             .map((e) => GameEntry.fromMap(e as Map))

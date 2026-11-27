@@ -40,6 +40,7 @@ class MainActivity : FlutterActivity() {
                         "win" to prefs.getBoolean("f_win", false),
                         "instant" to prefs.getBoolean("f_instant", false),
                         "atkX10" to prefs.getInt("atk_x10", 10),
+                        "fast_download" to prefs.getBoolean("fast_download", true),
                     )
                 )
                 "saveConfig" -> {
@@ -56,6 +57,8 @@ class MainActivity : FlutterActivity() {
                         .putBoolean("f_win", call.argument<Boolean>("win") ?: false)
                         .putBoolean("f_instant", call.argument<Boolean>("instant") ?: false)
                         .putInt("atk_x10", (call.argument<Int>("atkX10") ?: 10).coerceIn(10, 200))
+                        .putBoolean("fast_download",
+                            call.argument<Boolean>("fast_download") ?: true)
                         .apply()
                     result.success(true)
                 }
