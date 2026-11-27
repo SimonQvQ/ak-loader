@@ -15,8 +15,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # 下载加速的判定逻辑在 Kotlin 里，用 Python 复刻一份锁住不变量：合并同步、
+  # 数据完整、关闭前补 fsync、按文件而非线程判定。放在编译之前，逻辑改坏了
+  # 就不用等四分钟的 APK 构建才知道。
+  throttle-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载加速不变量
+        run: python3 scripts/test-download-tuning.py
+
   apk:
     runs-on: ubuntu-latest
+    needs: throttle-tests
     steps:
       - uses: actions/checkout@v4
 
