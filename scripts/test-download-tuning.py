@@ -37,6 +37,8 @@ class DownloadThrottle:
         # 跨线程共享：对应 Kotlin 里全局的 dirty 集合。
         self.dirty = set()
         self.lock = threading.Lock()
+        # 对应 Kotlin 的 closing ThreadLocal：补同步时取 fd 会再次触发 hook。
+        self._closing = threading.local()
         # 节流窗口按线程算，对应 Kotlin 的 lastSync ThreadLocal。
         self._local = threading.local()
 
@@ -48,6 +50,9 @@ class DownloadThrottle:
 
     def get_fd(self, handle, is_download_caller=True):
         """返回 True 表示放行（游戏会真的 fsync），False 表示隐藏。"""
+        # 补同步内部取 fd 的那次调用必须放行，否则拿回 None 就同步不了。
+        if getattr(self._closing, 'value', False):
+            return True
         if handle not in self.verdicts:
             self.verdicts[handle] = is_download_caller
         if not self.verdicts[handle]:
@@ -65,13 +70,23 @@ class DownloadThrottle:
             return True
 
     def before_close(self, handle):
+        # 只在集合操作上持锁：真正的 fsync 放到锁外，否则 get_fd 会再次进来
+        # 抢同一把锁（Kotlin 侧没有这把锁，模型里不该制造出这种死锁）。
         with self.lock:
             if handle not in self.dirty:
                 return
             self.dirty.discard(handle)
             self._set_last_sync(time.monotonic())
+        self._closing.value = True
+        try:
+            # 复刻 raf.fd 的行为：这一步会再次进入 get_fd。
+            if not self.get_fd(handle):
+                raise RuntimeError('fd 被节流拦成 None')
             os.fsync(handle.fileno())
-            self.real_syncs += 1
+            with self.lock:
+                self.real_syncs += 1
+        finally:
+            self._closing.value = False
 
 
 class ThrottleTests(unittest.TestCase):

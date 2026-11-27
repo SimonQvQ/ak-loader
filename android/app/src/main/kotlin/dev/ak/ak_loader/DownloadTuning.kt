@@ -70,12 +70,22 @@ object DownloadTuning {
     /** 节流窗口按线程算：不同下载线程各自有节奏，共用会把彼此压得更慢。 */
     private val lastSync = ThreadLocal.withInitial { 0L }
 
+    /**
+     * 正在补同步的线程标记。补同步需要拿回真实的 fd，而取 fd 走的就是被 hook 的
+     * `getFD()`，所以那一次调用必须绕过节流，否则拿到 null。
+     */
+    private val closing = ThreadLocal.withInitial { false }
+
     fun install(log: (String) -> Unit) {
         if (installed) return
         try {
             val getFd = RandomAccessFile::class.java.getMethod("getFD")
             XposedBridge.hookMethod(getFd, object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
+                    // 补同步时我们会自己调用 getFD()（见 hookClose），那次调用
+                    // 也会进到这个 hook 里。不做标记就会把 fd 换成 null，导致
+                    // 关闭前的那次 fsync 抛 NPE 被吞掉，文件尾部留在页缓存。
+                    if (closing.get()) return
                     val raf = param.thisObject as? RandomAccessFile ?: return
                     if (!isDownloadFile(raf)) return
 
@@ -117,10 +127,13 @@ object DownloadTuning {
                 // 这个文件只要有过被拦掉的 sync，就得在关闭前补一次。
                 if (!dirty.remove(raf)) return
                 lastSync.set(System.nanoTime())
+                closing.set(true)
                 try {
                     raf.fd.sync()
                 } catch (t: Throwable) {
                     // fd 已关闭或只读时同步会抛异常，忽略即可。
+                } finally {
+                    closing.set(false)
                 }
             }
         })
